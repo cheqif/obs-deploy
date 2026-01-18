@@ -1,0 +1,13 @@
+{
+  "BatchSize": 20,
+  "ThrottleLimit": 10,
+  "SuccessThreshold": 95,
+  "NewVersion": "30.0.2",
+  "Hosts": {
+    "Win": "hosts/windows_hosts.txt",
+    "Lin": "hosts/linux_hosts.txt"
+  },
+  "LinUser": "ubuntu",
+  "SlackWebhook": "https://hooks.slack.com/your/webhook"
+}
+{ "config": "value" }
