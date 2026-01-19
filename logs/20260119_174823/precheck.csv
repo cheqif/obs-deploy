@@ -1,0 +1,3 @@
+"Host","Type","Status","Error"
+"False","Win","Failed","This parameter set requires WSMan, and no supported WSMan client library was found. WSMan is either not installed or unavailable for this system."
+"True","Lin","Failed","The SSH client session has ended with error message: The SSH transport process has abruptly terminated causing this remote session to break."

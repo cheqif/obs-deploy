@@ -1,0 +1,5 @@
+"Host","Status","Version","Time","Log"
+"win-01","Success ✅","30.0.2","03:04:23","logs/20260119_030419/log_System.Management.Automation.Internal.Host.InternalHost.txt"
+"win-02","Success ✅","30.0.2","03:04:25","logs/20260119_030419/log_System.Management.Automation.Internal.Host.InternalHost.txt"
+"win-03","Success ✅","30.0.2","03:04:30","logs/20260119_030419/log_System.Management.Automation.Internal.Host.InternalHost.txt"
+"lin-01","Success ✅","30.0.2","03:04:32","logs/20260119_030419/log_System.Management.Automation.Internal.Host.InternalHost.txt"

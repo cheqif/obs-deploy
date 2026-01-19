@@ -1,0 +1,5 @@
+"Host","Type","Status","Error"
+"win1","Win","Failed","A parameter cannot be found that matches parameter name 'TimeOut'."
+"47.96.87.59","Win","Failed","A parameter cannot be found that matches parameter name 'TimeOut'."
+"47.96.87.59","Lin","Failed","A parameter cannot be found that matches parameter name 'SSHTransportArgs'."
+"linux-host-01","Lin","Failed","A parameter cannot be found that matches parameter name 'SSHTransportArgs'."

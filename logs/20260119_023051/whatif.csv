@@ -1,0 +1,7 @@
+"Host","Action","From","To","Status"
+"win-01","Would upgrade OBS","29.1.3","30.0.2","Ready"
+"win-02","Would upgrade OBS","29.1.3","30.0.2","Ready"
+"win-03","Would upgrade OBS","29.1.3","30.0.2","Ready"
+"lin-01","Would upgrade OBS","29.1.3","30.0.2","Ready"
+"lin-02","Would upgrade OBS","29.1.3","30.0.2","Ready"
+"lin-03","Would upgrade OBS","29.1.3","30.0.2","Ready"

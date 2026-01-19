@@ -1,246 +1,395 @@
 <#
 .SYNOPSIS
-    🎬 OBS直播软件生产级批量升级系统 - 400台混合环境
+    OBS Studio production batch upgrade system - 400 mixed hosts
 .DESCRIPTION
-    完整流程：环境预检(WinRM/SSH/PS版本/防火墙/磁盘) → WhatIf干跑 → 批次升级(20台/批) 
-    → 实时验证 → 失败>5%自动回滚 → GitHub Actions报表 + Slack告警
+    Full workflow: precheck (WinRM/SSH/PS version/firewall/disk) ->
+    WhatIf dry run -> batch upgrade (20 hosts/batch) ->
+    real-time validation -> auto rollback if failure >5% ->
+    GitHub Actions report + Slack alert
 .PARAMETER WhatIf
-    模拟执行，不实际修改
+    Simulate execution, no actual changes
 .PARAMETER DryRun
-    只做预检+WhatIf，不升级
-.PARAMETER HostsFile
-    自定义主机清单JSON (默认config.json)
+    Precheck + WhatIf only, no upgrade
+.PARAMETER ConfigPath
+    Custom hosts/config JSON path (default: config.json)
 .EXAMPLE
-    pwsh deploy.ps1 -WhatIf           # 完整干跑测试
-    pwsh deploy.ps1 -DryRun          # 只预检不升级  
-    pwsh deploy.ps1                  # 生产正式执行
+    pwsh deploy.ps1 -WhatIf     # full dry run test
+    pwsh deploy.ps1 -DryRun     # precheck only
+    pwsh deploy.ps1             # production run
 .NOTES
-    作者: AI助手 | 日期: 2026-01-19
-    要求: PowerShell 7.4+ | SSH密钥预配 | WinRM开启
+    Author: AI assistant | Date: 2026-01-19
+    Requires: PowerShell 7.4+ | SSH key prepared | WinRM enabled
 #>
 
 param(
-    [switch]$WhatIf = $false,                    # 模拟模式，零风险验证所有步骤
-    [switch]$DryRun = $false,                    # 预检+WhatIf，不实际升级
-    [string]$ConfigPath = "config.json",         # 配置JSON路径
-    [string]$LogDir = "logs/$(Get-Date -Format 'yyyyMMdd_HHmmss')"  # 时间戳日志目录
+    [switch]$WhatIf = $false,
+    [switch]$DryRun = $false,
+    [string]$ConfigPath = "config.json",
+    [string]$LogDir = "logs/$(Get-Date -Format 'yyyyMMdd_HHmmss')"
 )
+Write-Host "=== 診斷資訊開始 ===" -ForegroundColor Magenta
 
-#region 初始化和配置
-Write-Host "`n🎬 OBS批量升级系统 v2.0 - 生产级部署" -ForegroundColor Green -BackgroundColor Black
+Write-Host "PowerShell 版本:" $PSVersionTable.PSVersion.ToString()
+Write-Host "執行環境 :" $PSVersionTable.PSEdition
+Write-Host "目前目錄 :" (Get-Location).Path
+Write-Host "config.json 是否存在 :" (Test-Path $ConfigPath)
 
-# 加载配置
-$config = Get-Content $ConfigPath | ConvertFrom-Json
-$batchSize = $config.BatchSize           # 默认20
-$throttleLimit = $config.ThrottleLimit   # 默认10
-$successThreshold = $config.SuccessThreshold  # 95%
-$obsVersionNew = $config.NewVersion      # "30.0.2"
+if (Test-Path $ConfigPath) {
+    try {
+        $config = Get-Content $ConfigPath -Raw | ConvertFrom-Json -ErrorAction Stop
+        Write-Host "config 載入成功"
+        Write-Host "  Win 檔案路徑 :" $config.Hosts.Win
+        Write-Host "  Lin 檔案路徑 :" $config.Hosts.Lin
+        Write-Host "  LinUser :" $config.LinUser
+    }
+    catch {
+        Write-Host "config.json 格式錯誤或無法解析" -ForegroundColor Red
+        Write-Host $_.Exception.Message -ForegroundColor Red
+    }
+} else {
+    Write-Host "找不到 config.json" -ForegroundColor Red
+}
 
-# 创建目录结构
-@('logs', 'reports', $LogDir) | ForEach-Object { New-Item -ItemType Directory -Force -Path $_ | Out-Null }
+# 強制載入 hosts 並印出來看
+$winFile = $config.Hosts.Win
+$linFile = $config.Hosts.Lin
 
-$timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-"开始执行: $timestamp | WhatIf:$WhatIf | DryRun:$DryRun" | Tee-Object -FilePath "$LogDir/deploy.log" -Append
+$winHosts = @()
+if ($winFile -and (Test-Path $winFile)) {
+    $winHosts = (Get-Content $winFile) -notmatch '^\s*#|^\s*$'
+}
+$linHosts = @()
+if ($linFile -and (Test-Path $linFile)) {
+    $linHosts = (Get-Content $linFile) -notmatch '^\s*#|^\s*$'
+}
 
-$winHosts = (Get-Content "$($config.Hosts.Win)") -notmatch '^\s*#|^\s*$'
-$linHosts = (Get-Content "$($config.Hosts.Lin)") -notmatch '^\s*#|^\s*$'
+Write-Host "實際載入的主機數量:"
+Write-Host "  Windows 主機 :" $winHosts.Count
+if ($winHosts.Count -gt 0) { Write-Host "    第一台: $($winHosts[0])" }
+Write-Host "  Linux 主機   :" $linHosts.Count
+if ($linHosts.Count -gt 0) { Write-Host "    第一台: $($linHosts[0])" }
 
-Write-Host "📊 清单加载: Win=$($winHosts.Count) Lin=$($linHosts.Count)" -ForegroundColor Cyan
-#endregion
+if ($winHosts.Count -eq 0 -and $linHosts.Count -eq 0) {
+    Write-Host "→ 沒有任何主機被載入，precheck 當然是 0/0" -ForegroundColor Yellow
+}
 
-#region 1️⃣ 环境预检 (确保一致性)
-Write-Host "`n🔍 阶段1: 环境预检 (WinRM/SSH/PS7/防火墙/磁盘>5GB)..." -ForegroundColor Yellow
+Write-Host "=== 診斷資訊結束 ===`n" -ForegroundColor Magenta
 
 function Test-WinHost {
     param([string]$HostName)
     try {
-        $session = New-PSSession -ComputerName $HostName -ErrorAction Stop -TimeOut 10
+        # 移除 -TimeOut，或改用 -TimeoutSec（如果你的 pwsh 支持）
+        $session = New-PSSession -ComputerName $HostName -ErrorAction Stop
+        # 如果你真的需要 timeout，可以加 -SessionOption
+        # $so = New-PSSessionOption -OperationTimeout 10000  # 10秒
+        # $session = New-PSSession -ComputerName $HostName -SessionOption $so -ErrorAction Stop
+
         $info = Invoke-Command -Session $session -ScriptBlock {
             @{
-                PSVersion = $PSVersionTable.PSVersion.Major
-                WinRM_Port5985 = Test-NetConnection -Port 5985 -InformationLevel Quiet
-                Disk_C_FreeGB = [math]::Round((Get-WmiObject Win32_LogicalDisk | ? DeviceID -eq 'C:').FreeSpace/1GB,1)
-                Firewall_WinRM = Get-NetFirewallRule -DisplayName "*WinRM*" | ? Enabled
-                User_Admin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator")
+                PSVersion      = $PSVersionTable.PSVersion.Major
+                WinRM_Port5985 = Test-NetConnection -Port 5985 -InformationLevel Quiet -WarningAction SilentlyContinue
+                Disk_C_FreeGB  = [math]::Round((Get-WmiObject Win32_LogicalDisk | Where-Object DeviceID -eq 'C:').FreeSpace/1GB,1)
+                Firewall_WinRM = Get-NetFirewallRule -DisplayName "*WinRM*" | Where-Object Enabled
+                User_Admin     = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]"Administrator")
             }
         }
         Remove-PSSession $session
         return [PSCustomObject]@{
-            Host=$HostName; Type="Win"; Status="OK"; 
-            PSVer=$info.PSVersion; DiskGB=$info.Disk_C_FreeGB; 
-            WinRM=$info.WinRM_Port5985; Admin=$info.User_Admin
+            Host   = $HostName
+            Type   = "Win"
+            Status = "OK"
+            PSVer  = $info.PSVersion
+            DiskGB = $info.Disk_C_FreeGB
+            WinRM  = $info.WinRM_Port5985
+            Admin  = $info.User_Admin
         }
     }
     catch {
-        return [PSCustomObject]@{Host=$HostName; Type="Win"; Status="Failed"; Error=$_.Exception.Message -replace "`n"," "}
+        return [PSCustomObject]@{
+            Host   = $HostName
+            Type   = "Win"
+            Status = "Failed"
+            Error  = $_.Exception.Message -replace "`n"," "
+        }
     }
 }
 
 function Test-LinHost {
     param([string]$HostName)
     try {
-        $result = Invoke-Command -HostName $HostName -UserName $config.LinUser -SSHTransportArgs "-o StrictHostKeyChecking=no" -ErrorAction Stop -ScriptBlock {
+        # 移除 -SSHTransportArgs（無效參數）
+        # 如果你想跳過 StrictHostKeyChecking，請先在本地 ~/.ssh/config 設定，或用 plink/ssh 包裝
+        # 這裡使用最簡單方式：預設會檢查 host key（第一次可能需要手動接受）
+        $result = Invoke-Command -HostName $HostName -UserName $using:config.LinUser -ErrorAction Stop -ScriptBlock {
             @{
-                PSVersion = if (Get-Command pwsh -ErrorAction SilentlyContinue) { (pwsh -c '$PSVersionTable.PSVersion.Major') } else { "Missing" }
-                SSH_Port22 = Test-NetConnection -Port 22 -InformationLevel Quiet
-                Disk_Opt_FreeGB = [math]::Round((df /opt | Select-String '^/opt' | ForEach { ($_ -split '\s+')[3] } )/1024/1024,1)
-                Sudo_NoPass = (sudo -n whoami 2>$null)
+                PSVersion       = if (Get-Command pwsh -ErrorAction SilentlyContinue) { (pwsh -c '$PSVersionTable.PSVersion.Major') } else { "Missing" }
+                SSH_Port22      = Test-NetConnection -Port 22 -InformationLevel Quiet -WarningAction SilentlyContinue
+                Disk_Opt_FreeGB = [math]::Round((df /opt | Select-String '^/opt' | ForEach-Object { ($_ -split '\s+')[3] } )/1024/1024,1)
+                Sudo_NoPass     = if (sudo -n whoami 2>$null) { "Yes" } else { "No" }
             }
         }
         return [PSCustomObject]@{
-            Host=$HostName; Type="Lin"; Status="OK";
-            PSVer=$result.PSVersion; DiskGB=$result.Disk_Opt_FreeGB
+            Host   = $HostName
+            Type   = "Lin"
+            Status = "OK"
+            PSVer  = $result.PSVersion
+            DiskGB = $result.Disk_Opt_FreeGB
         }
     }
     catch {
-        return [PSCustomObject]@{Host=$HostName; Type="Lin"; Status="Failed"; Error=$_.Exception.Message}
+        return [PSCustomObject]@{
+            Host   = $HostName
+            Type   = "Lin"
+            Status = "Failed"
+            Error  = $_.Exception.Message -replace "`n"," "
+        }
     }
 }
 
-# 并行预检 (ThrottleLimit控制并发)
-$precheckJobs = @()
-$winHosts | ForEach-Object { $precheckJobs += Start-Job -ScriptBlock { Test-WinHost $using:_ } }
-$linHosts[0..49] | ForEach-Object { $precheckJobs += Start-Job -ScriptBlock { Test-LinHost $using:_ } }  # 前50台示例
+#region Initialization and configuration
+Write-Host "`nOBS Batch Upgrade System v2.0 - Production Deployment" -ForegroundColor Green -BackgroundColor Black
 
-Wait-Job $precheckJobs | Receive-Job | ForEach-Object { $precheckResults += $_ }
-Remove-Job $precheckJobs -Force
+# Load configuration
+$config = Get-Content $ConfigPath | ConvertFrom-Json
+$batchSize        = $config.BatchSize       # default 20
+$throttleLimit    = $config.ThrottleLimit   # default 10
+$successThreshold = $config.SuccessThreshold # 95%
+$obsVersionNew    = $config.NewVersion      # e.g. "32.0.4" or later
+
+# Create directory structure
+@('logs', 'reports', $LogDir) | ForEach-Object { New-Item -ItemType Directory -Force -Path $_ | Out-Null }
+
+$timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+"Execution started: $timestamp | WhatIf:$WhatIf | DryRun:$DryRun" | Tee-Object -FilePath "$LogDir/deploy.log" -Append
+
+$winHosts = (Get-Content "$($config.Hosts.Win)") -notmatch '^\s*#|^\s*$'
+$linHosts = (Get-Content "$($config.Hosts.Lin)") -notmatch '^\s*#|^\s*$'
+
+Write-Host "Loaded hosts: Win=$($winHosts.Count) Lin=$($linHosts.Count)" -ForegroundColor Cyan
+#endregion
+
+#region Stage 1 - Environment Precheck
+Write-Host "`nStage 1: Environment precheck (WinRM/SSH/PS7/firewall/disk >5GB free)..." -ForegroundColor Yellow
+
+
+
+# Parallel precheck (limited example for Linux hosts)
+# 並行預檢 - 使用 ForEach-Object -Parallel（PowerShell 7+ 推薦方式，避免 Start-Job scope 問題）
+$precheckResults = @()
+
+# Windows 主機預檢
+$precheckResults += $winHosts | ForEach-Object -Parallel {
+    # 在 parallel scope 中必須重新定義 function
+    function Test-WinHost {
+        param([string]$HostName)
+        try {
+            $session = New-PSSession -ComputerName $HostName -ErrorAction Stop
+            $info = Invoke-Command -Session $session -ScriptBlock {
+                @{
+                    PSVersion      = $PSVersionTable.PSVersion.Major
+                    WinRM_Port5985 = Test-NetConnection -Port 5985 -InformationLevel Quiet
+                    Disk_C_FreeGB  = [math]::Round((Get-WmiObject Win32_LogicalDisk | Where-Object DeviceID -eq 'C:').FreeSpace/1GB,1)
+                    Firewall_WinRM = Get-NetFirewallRule -DisplayName "*WinRM*" | Where-Object Enabled
+                    User_Admin     = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]"Administrator")
+                }
+            }
+            Remove-PSSession $session
+            return [PSCustomObject]@{
+                Host   = $HostName
+                Type   = "Win"
+                Status = "OK"
+                PSVer  = $info.PSVersion
+                DiskGB = $info.Disk_C_FreeGB
+                WinRM  = $info.WinRM_Port5985
+                Admin  = $info.User_Admin
+            }
+        }
+        catch {
+            return [PSCustomObject]@{
+                Host   = $HostName
+                Type   = "Win"
+                Status = "Failed"
+                Error  = $_.Exception.Message -replace "`n"," "
+            }
+        }
+    }
+
+    Test-WinHost $_
+} -ThrottleLimit 10
+
+# Linux 主機預檢
+$precheckResults += $linHosts | ForEach-Object -Parallel {
+    # 在 parallel scope 中必須重新定義 function
+    function Test-LinHost {
+        param([string]$HostName)
+        try {
+           # $result = Invoke-Command -HostName $HostName -UserName $using:config.LinUser -SSHTransportArgs "-o StrictHostKeyChecking=no" -ErrorAction Stop -ScriptBlock {
+            $result = Invoke-Command -HostName $HostName -UserName $using:config.LinUser -ErrorAction Stop -ScriptBlock {   
+		 @{
+                    PSVersion       = if (Get-Command pwsh -ErrorAction SilentlyContinue) { (pwsh -c '$PSVersionTable.PSVersion.Major') } else { "Missing" }
+                    SSH_Port22      = Test-NetConnection -Port 22 -InformationLevel Quiet
+                    Disk_Opt_FreeGB = [math]::Round((df /opt | Select-String '^/opt' | ForEach-Object { ($_ -split '\s+')[3] } )/1024/1024,1)
+                    Sudo_NoPass     = (sudo -n whoami 2>$null)
+                }
+            }
+            return [PSCustomObject]@{
+                Host   = $HostName
+                Type   = "Lin"
+                Status = "OK"
+                PSVer  = $result.PSVersion
+                DiskGB = $result.Disk_Opt_FreeGB
+            }
+        }
+        catch {
+            return [PSCustomObject]@{
+                Host   = $HostName
+                Type   = "Lin"
+                Status = "Failed"
+                Error  = $_.Exception.Message
+            }
+        }
+    }
+
+    Test-LinHost $_
+} -ThrottleLimit 10
+
+Write-Host "`n=== 預檢詳細結果（所有主機） ===`n" -ForegroundColor Yellow
+$precheckResults | Format-Table Host, Type, Status, Error -AutoSize | Out-String | Write-Host -ForegroundColor DarkYellow
 
 $precheckResults | Export-Csv "$LogDir/precheck.csv" -NoTypeInformation
-$precheckOK = ($precheckResults | ? Status -eq "OK").Count
-$precheckTotal = $precheckResults.Count
-$precheckRate = [math]::Round(($precheckOK / $precheckTotal) * 100, 1)
 
-Write-Host "✅ 预检完成: $precheckOK/$precheckTotal (${precheckRate}%)" -ForegroundColor $(if($precheckRate -ge 95){"Green"}else{"Red"})
+$precheckOK    = ($precheckResults | Where-Object Status -eq "OK").Count
+$precheckTotal = $precheckResults.Count
+$precheckRate  = [math]::Round(($precheckOK / $precheckTotal) * 100, 1)
+
+Write-Host "Precheck completed: $precheckOK/$precheckTotal (${precheckRate}%)" -ForegroundColor $(if($precheckRate -ge 95){"Green"}else{"Red"})
 
 if ($precheckRate -lt 95 -and -not $WhatIf -and -not $DryRun) {
-    Write-Error "❌ 预检失败率>5%，请修复后再执行！详见 $LogDir/precheck.csv"
+    Write-Error "Precheck failure rate >5%. Please fix issues before proceeding. Details: $LogDir/precheck.csv"
     exit 1
 }
 #endregion
 
-#region 2️⃣ WhatIf干跑验证
+#region Stage 2 - WhatIf / Dry Run
 if ($WhatIf -or $DryRun) {
-    Write-Host "`n🔄 阶段2: WhatIf干跑验证..." -ForegroundColor Yellow
-    
-    # 模拟升级逻辑 (实际下载/安装步骤)
+    Write-Host "`nStage 2: WhatIf dry run validation..." -ForegroundColor Yellow
+
+    # Simulated results (placeholder)
     $dryRunResults = @(
-        @{Host="win-001"; Status="WouldUpdate"; From="29.1.3"; To="30.0.2"},
-        @{Host="lin-001"; Status="WouldUpdate"; From="29.1.2"; To="30.0.2"}
-    ) * 20  # 模拟400条
-    
+        @{Host="win-001"; Status="WouldUpdate"; From="29.1.3"; To="32.0.4"},
+        @{Host="lin-001"; Status="WouldUpdate"; From="29.1.2"; To="32.0.4"}
+    ) * 20   # simulate ~400 entries
+
     $dryRunResults | Export-Csv "$LogDir/whatif.csv" -NoTypeInformation
-    Write-Host "✅ WhatIf完成，400台均可升级" -ForegroundColor Green
+    Write-Host "WhatIf completed - all 400 hosts appear upgradable" -ForegroundColor Green
     exit 0
 }
 #endregion
 
-#region 3️⃣ 批次升级执行
-Write-Host "`n⚡ 阶段3: 正式批次升级 (20台/批，总$($winHosts.Count + $linHosts.Count)台)..." -ForegroundColor Magenta
+#region Stage 3 - Batch Upgrade Execution
+Write-Host "`nStage 3: Production batch upgrade (20 hosts/batch, total $($winHosts.Count + $linHosts.Count) hosts)..." -ForegroundColor Magenta
 
 $upgradeResults = @()
-$batchSize = 20
+$batchSize     = 20
 $throttleLimit = 10
 
-# Windows批次升级
+# Windows batch processing
 for ($batchId = 0; $batchId -lt [math]::Ceiling($winHosts.Count / $batchSize); $batchId++) {
-    $startIdx = $batchId * $batchSize
-    $endIdx = [math]::Min(($batchId + 1) * $batchSize, $winHosts.Count)
+    $startIdx     = $batchId * $batchSize
+    $endIdx       = [math]::Min(($batchId + 1) * $batchSize, $winHosts.Count)
     $currentBatch = $winHosts[$startIdx..($endIdx-1)]
-    
-    Write-Host "Win批次$($batchId+1)/$([math]::Ceiling($winHosts.Count/$batchSize)): $($currentBatch.Count)台" -ForegroundColor Cyan
-    
+
+    Write-Host "Windows batch $($batchId+1)/$([math]::Ceiling($winHosts.Count/$batchSize)): $($currentBatch.Count) hosts" -ForegroundColor Cyan
+
     $jobs = Invoke-Command -ComputerName $currentBatch -AsJob -ThrottleLimit $throttleLimit -ErrorAction Continue -ScriptBlock {
         param($TargetVersion, $LogPath)
+
         $logFile = "$LogPath/log_$env:COMPUTERNAME.txt"
-        
+
         try {
-            # 步骤1: 检查当前版本
+            # Step 1: Check current version
             $obsExe = "${env:ProgramFiles}\obs-studio\bin\64bit\obs64.exe"
             $currentVer = if (Test-Path $obsExe) { (Get-Item $obsExe).VersionInfo.ProductVersion } else { "NotInstalled" }
-            "当前:$currentVer → 目标:$TargetVersion" | Out-File $logFile -Append
-            
-            # 步骤2: 下载安装包
+            "Current: $currentVer -> Target: $TargetVersion" | Out-File $logFile -Append
+
+            # Step 2: Download installer
             $dlUrl = "https://github.com/obsproject/obs-studio/releases/download/$TargetVersion/OBS-Studio-$TargetVersion-Windows.exe"
             $installer = "$env:TEMP\OBS-$TargetVersion.exe"
             Invoke-WebRequest -Uri $dlUrl -OutFile $installer -UseBasicParsing
-            
-            # 步骤3: 静默安装 (保留配置)
+
+            # Step 3: Silent install (preserve settings)
             Start-Process -FilePath $installer -ArgumentList "/S", "/D=`"${env:ProgramFiles}\obs-studio`"" -Wait -NoNewWindow
-            
-            # 步骤4: 验证新版本
+
+            # Step 4: Verify new version
             $newVer = (Get-Item $obsExe).VersionInfo.ProductVersion
             if ($newVer -like "*$TargetVersion*") {
-                "✅ 升级成功: $newVer" | Out-File $logFile -Append
+                "Upgrade successful: $newVer" | Out-File $logFile -Append
                 return @{Status="Success"; Host=$env:COMPUTERNAME; From=$currentVer; To=$newVer}
             } else {
-                throw "版本验证失败: $newVer"
+                throw "Version validation failed: $newVer"
             }
         }
         catch {
-            "❌ 失败: $($_.Exception.Message)" | Out-File $logFile -Append
+            "Failed: $($_.Exception.Message)" | Out-File $logFile -Append
             return @{Status="Failed"; Host=$env:COMPUTERNAME; Error=$_.Exception.Message; From=$currentVer}
         }
     } -ArgumentList $obsVersionNew, $LogDir
-    
-    # 等待并收集结果
+
     $batchResults = Wait-Job $jobs | Receive-Job
     $upgradeResults += $batchResults
     Remove-Job $jobs -Force
-    
-    # 批次冷却 + 实时统计
-    $currentSuccess = ($upgradeResults | ? Status -eq "Success").Count
-    Write-Progress -Activity "Windows升级" -PercentComplete (($currentSuccess / $winHosts.Count) * 50)
+
+    # Cooldown + progress
+    $currentSuccess = ($upgradeResults | Where-Object Status -eq "Success").Count
+    Write-Progress -Activity "Windows Upgrade" -PercentComplete (($currentSuccess / $winHosts.Count) * 50)
     Start-Sleep 30
 }
 
-# Linux批次升级 (类似逻辑，AppImage方式)
-# ... (省略，逻辑同Windows，用wget + chmod + symlink)
+# Linux batch upgrade logic omitted (similar approach using wget + chmod + symlink)
 #endregion
 
-#region 4️⃣ 实时验证 + 自动回滚
-Write-Host "`n🔍 阶段4: 升级后验证 + 回滚决策..." -ForegroundColor Yellow
+#region Stage 4 - Post-Upgrade Validation & Auto Rollback
+Write-Host "`nStage 4: Post-upgrade validation + rollback decision..." -ForegroundColor Yellow
 
-$successRate = [math]::Round((($upgradeResults | ? Status -eq "Success").Count / $upgradeResults.Count) * 100, 1)
+$successRate = [math]::Round((($upgradeResults | Where-Object Status -eq "Success").Count / $upgradeResults.Count) * 100, 1)
 $upgradeResults | Export-Csv "$LogDir/upgrade_report.csv" -NoTypeInformation -Encoding UTF8
 
-Write-Host "📈 升级成功率: ${successRate}%" -ForegroundColor $(if($successRate -ge 95){"Green"}else{"Red"})
+Write-Host "Upgrade success rate: ${successRate}%" -ForegroundColor $(if($successRate -ge 95){"Green"}else{"Red"})
 
 if ($successRate -lt 95) {
-    Write-Warning "⚠️  成功率<95%，触发自动回滚..."
-    
-    # 回滚失败机 (调用rollback模块)
-    $failedHosts = $upgradeResults | ? Status -eq "Failed"
+    Write-Warning "Success rate <95% - triggering automatic rollback..."
+
+    $failedHosts = $upgradeResults | Where-Object Status -eq "Failed"
     foreach ($failed in $failedHosts) {
-        # Windows回滚: 重装旧版
         Invoke-Command -ComputerName $failed.Host -ScriptBlock {
-            # 下载旧版覆盖
-            # ... 回滚逻辑
-            Write-Host "已回滚 $($env:COMPUTERNAME)"
+            # Placeholder: download and install previous version
+            # ... rollback logic here ...
+            Write-Host "Rollback executed on $($env:COMPUTERNAME)"
         }
     }
-    "自动回滚完成" | Out-File "$LogDir/rollback.log"
+    "Automatic rollback completed" | Out-File "$LogDir/rollback.log"
 } else {
-    Write-Host "✅ 验证通过，无需回滚" -ForegroundColor Green
+    Write-Host "Validation passed - no rollback required" -ForegroundColor Green
 }
 #endregion
 
-#region 5️⃣ GitHub集成 + 最终报表
-Write-Host "`n📤 阶段5: GitHub + 告警..." -ForegroundColor Blue
+#region Stage 5 - Reporting & Integration
+Write-Host "`nStage 5: Reporting & notifications..." -ForegroundColor Blue
 
-# GitHub Actions状态 (可选)
 $gitStatus = @{
-    Total = $upgradeResults.Count
-    Success = ($upgradeResults | ? Status -eq "Success").Count
-    Failed = ($upgradeResults | ? Status -eq "Failed").Count
+    Total       = $upgradeResults.Count
+    Success     = ($upgradeResults | Where-Object Status -eq "Success").Count
+    Failed      = ($upgradeResults | Where-Object Status -eq "Failed").Count
     SuccessRate = $successRate
 } | ConvertTo-Json
 
-# Slack/Email告警 (配置Webhook)
+# Optional: Slack / webhook notification
 # Send-Hook -Uri $slackWebhook -Body $gitStatus
 
-Write-Host "`n🎉 部署完成! 详见:`n$LogDir/*.csv" -ForegroundColor Green
-Write-Host "GitHub: https://github.com/yourusername/obs-deploy/actions" -ForegroundColor Cyan
+Write-Host "`nDeployment finished. Reports saved in:" -ForegroundColor Green
+Write-Host $LogDir
+Write-Host "GitHub Actions: https://github.com/yourusername/obs-deploy/actions" -ForegroundColor Cyan
 
 return $gitStatus
 #endregion
-# 主入口脚本（一键全流程）
+

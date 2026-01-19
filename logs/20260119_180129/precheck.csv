@@ -1,0 +1,3 @@
+"Host","Type","Status","Error"
+"False","Win","Failed","Connecting to remote server False failed with the following error message : MI_RESULT_FAILED For more information, see the about_Remote_Troubleshooting Help topic."
+"True","Lin","Failed","The SSH client session has ended with error message: The SSH transport process has abruptly terminated causing this remote session to break."

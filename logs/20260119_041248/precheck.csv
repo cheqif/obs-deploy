@@ -1,0 +1,3 @@
+"Host","Type","Status","Error","PSComputerName","RunspaceId","PSShowComputerName"
+"","Win","Failed","Cannot validate argument on parameter 'ComputerName'. The argument is null, empty, or an element of the argument collection contains a null value. Supply a collection that does not contain any null values and then try the command again.","localhost","7e026669-1562-4247-833d-375c14daf7f9","False"
+"","Lin","Failed","Cannot validate argument on parameter 'HostName'. The argument is null, empty, or an element of the argument collection contains a null value. Supply a collection that does not contain any null values and then try the command again.","localhost","7fe118ac-80f0-4379-a572-87e1834af6bc","False"
